@@ -33,6 +33,8 @@ class CausalSelfAttention(nn.Module):
         assert config.n_embd % config.n_head == 0
         # key, query, value projections for all heads, but in a batch
         self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=config.bias)
+        self.k_cache = None
+        self.v_vache = None
         # output projection
         self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
         # regularization
@@ -41,10 +43,13 @@ class CausalSelfAttention(nn.Module):
         self.n_head = config.n_head
         self.n_embd = config.n_embd
         self.dropout = config.dropout
+        self.type = torch.float32
+        self.cache = False
         # flash attention make GPU go brrrrr but support is only in PyTorch >= 2.0
-        self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
+        self.flash = False
+        #self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
         if not self.flash:
-            print("WARNING: using slow attention. Flash Attention requires PyTorch >= 2.0")
+          #  print("WARNING: using slow attention. Flash Attention requires PyTorch >= 2.0")
             # causal mask to ensure that attention is only applied to the left in the input sequence
             self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
                                         .view(1, 1, config.block_size, config.block_size))
@@ -53,11 +58,28 @@ class CausalSelfAttention(nn.Module):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
 
         # calculate query, key, values for all heads in batch and move head forward to be the batch dim
-        q, k, v  = self.c_attn(x).split(self.n_embd, dim=2)
+        
+        if self.cache == False or self.k_cache == None :
+            q, k, v  = self.c_attn(x).split(self.n_embd, dim=2)
+        else:
+            q, k ,v = self.c_attn(x[:,T - 1:T,:]).split(self.n_embd,dim = 2)
+            T = 1
+        # print(self.type)
         k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-
+        
+        if self.cache == True:
+            if self.k_cache == None:
+                self.k_cache = k.to(dtype=self.type)
+                self.v_cache = v.to(dtype=self.type)
+            else:
+                self.k_cache = torch.cat((self.k_cache,k.to(dtype=self.type)),dim = 2)
+                self.v_cache = torch.cat((self.v_cache,v.to(dtype=self.type)),dim = 2)     
+            
+            k = self.k_cache.to(q.dtype)
+            v = self.v_cache.to(q.dtype)
+        
         # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
         if self.flash:
             # efficient attention using Flash Attention CUDA kernels
@@ -65,10 +87,11 @@ class CausalSelfAttention(nn.Module):
         else:
             # manual implementation of attention
             att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-            att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
+            if T > 1:
+                att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf'))
             att = F.softmax(att, dim=-1)
             att = self.attn_dropout(att)
-            y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
+            y = att @ v
         y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 
         # output projection
@@ -170,8 +193,19 @@ class GPT(nn.Module):
     def forward(self, idx, targets=None):
         device = idx.device
         b, t = idx.size()
-        assert t <= self.config.block_size, f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
-        pos = torch.arange(0, t, dtype=torch.long, device=device) # shape (t)
+        poczatek = self.transformer.h[0].attn
+        offset = poczatek.k_cache
+        if offset == None:
+            offset = 0
+        else:
+            offset = poczatek.k_cache.size(2)
+        # print("offset : ",offset)
+        # print("cache : ",poczatek.cache)
+        
+        # print("t :",t)
+        # print("block_size :",self.config.block_size)
+        assert offset + t <= self.config.block_size, f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
+        pos = torch.arange(offset, offset + t, dtype=torch.long, device=device) # shape (t)
 
         # forward the GPT model itself
         tok_emb = self.transformer.wte(idx) # token embeddings of shape (b, t, n_embd)
@@ -303,15 +337,26 @@ class GPT(nn.Module):
         return mfu
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None,use_cache = False,type = torch.float32):
         """
         Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
         the sequence max_new_tokens times, feeding the predictions back into the model each time.
         Most likely you'll want to make sure to be in model.eval() mode of operation for this.
         """
-        for _ in range(max_new_tokens):
+        for block in self.transformer.h:
+            block.attn.type = type
+            block.attn.cache = use_cache
+            block.attn.k_cache = None
+            block.attn.v_cache = None
+
+        for step in range(max_new_tokens):
             # if the sequence context is growing too long we must crop it at block_size
-            idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
+            if step == 0:
+                idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
+            else:
+                idx_cond = idx
+                if use_cache == True:
+                    idx_cond = idx[:,-1:]
             # forward the model to get the logits for the index in the sequence
             logits, _ = self(idx_cond)
             # pluck the logits at the final step and scale by desired temperature
@@ -326,5 +371,71 @@ class GPT(nn.Module):
             idx_next = torch.multinomial(probs, num_samples=1)
             # append sampled index to the running sequence and continue
             idx = torch.cat((idx, idx_next), dim=1)
-
+        
+        suma = 0
+        for block in self.transformer.h:
+            block.attn.cache = False
+            if block.attn.k_cache != None:
+                suma+=block.attn.k_cache.element_size() * block.attn.k_cache.numel()
+            if block.attn.v_cache != None:
+                suma+=block.attn.v_cache.element_size() * block.attn.v_cache.numel()  
+            block.attn.type = torch.float32
+            block.attn.k_cache = None
+            block.attn.v_cache = None
+        print('cached MB ', suma * 4 / (1024 * 1024))
         return idx
+    
+def jakosc(model,use_cache,type,model_1,use_cache_1,type_1,max_new_tokens,idx):
+    for block in model.transformer.h:
+        block.attn.type = type
+        block.attn.cache = use_cache
+        block.attn.k_cache = None
+        block.attn.v_cache = None
+
+    for block in model_1.transformer.h:
+        block.attn.type = type_1
+        block.attn.cache = use_cache_1
+        block.attn.k_cache = None
+        block.attn.v_cache = None
+    
+    suma = 0
+
+    for step in range(max_new_tokens):
+        if step == 0:
+            idx_cond = idx if idx.size(1) <= model.config.block_size else idx[:, -model.config.block_size:]    
+            idx_cond_1 = idx if idx.size(1) <= model_1.config.block_size else idx[:, -model_1.config.block_size:]    
+        else:
+            idx_cond = idx
+            idx_cond_1 = idx
+            if use_cache == True:
+                idx_cond = idx[:,-1:]
+            if use_cache_1 == True:
+                idx_cond_1 = idx[:,-1:]
+        logits, _ = model(idx_cond)
+        logits1, _ = model_1(idx_cond_1)
+        mse = 0
+        for iterator in range(logits.size(2)):
+            mse+=(logits[0,-1,iterator] - logits1[0,-1,iterator]) * (logits[0,-1,iterator] - logits1[0,-1,iterator])
+        mse/=logits.size(2)
+        suma+=mse
+        logits = logits[:,-1,:]
+        probs = F.softmax(logits,dim = -1)
+        idx_next = torch.multinomial(probs,num_samples = 1)
+        idx = torch.cat((idx,idx_next),dim = 1)
+    
+    
+
+    print("MSE : ",suma / max_new_tokens)
+    
+    for block in model.transformer.h:
+        block.attn.type = torch.float32
+        block.attn.cache = False
+        block.attn.k_cache = None
+        block.attn.v_cache = None
+
+    for block in model_1.transformer.h:
+        block.attn.type = torch.float32
+        block.attn.cache = False
+        block.attn.k_cache = None
+        block.attn.v_cache = None
+        

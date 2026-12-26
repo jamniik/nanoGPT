@@ -6,6 +6,7 @@ import pickle
 from contextlib import nullcontext
 import torch
 import tiktoken
+import time
 from model import GPTConfig, GPT
 
 # -----------------------------------------------------------------------------
@@ -87,3 +88,17 @@ with torch.no_grad():
             y = model.generate(x, max_new_tokens, temperature=temperature, top_k=top_k)
             print(decode(y[0].tolist()))
             print('---------------')
+
+# model.eval()
+# with torch.inference_mode():
+#     start = time.perf_counter()
+#     y = model.generate(
+#         x,
+#         max_new_tokens = 1000,
+#         temperature = 1.0,
+#         top_k = 200
+#     )
+#     elapsed = time.perf_counter() - start
+#     generated = y.shape[1] - x.shape[1]
+#     print("Czas: ",elapsed)
+#     print("Ilosc:",generated)
