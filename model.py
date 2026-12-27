@@ -6,7 +6,7 @@ https://github.com/openai/gpt-2/blob/master/src/model.py
 2) huggingface/transformers PyTorch implementation:
 https://github.com/huggingface/transformers/blob/main/src/transformers/models/gpt2/modeling_gpt2.py
 """
-
+import numpy as np
 import math
 import inspect
 from dataclasses import dataclass
@@ -14,6 +14,20 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+
+def kompresja(x,x_max,x_min,type):
+    q_max = torch.iinfo(type).max
+    q_min = torch.iinfo(type).min
+    scale = (x_max - x_min).clamp_min(1e-8)
+    q = (x - x_min.unsqueeze(-1)) / scale.unsqueeze(-1)
+    q = (q_max - q_min) * q + q_min
+    return torch.round(q).clamp(q_min,q_max).to(dtype=type)
+ 
+def przywroc(val,val_max,val_min):
+    q_max = torch.iinfo(val.dtype).max
+    q_min = torch.iinfo(val.dtype).min
+    scale = (val_max - val_min).unsqueeze(-1)
+    return (val.float() - q_min) / (q_max - q_min) * scale + val_min.unsqueeze(-1) 
 
 class LayerNorm(nn.Module):
     """ LayerNorm but with an optional bias. PyTorch doesn't support simply bias=False """
@@ -34,7 +48,11 @@ class CausalSelfAttention(nn.Module):
         # key, query, value projections for all heads, but in a batch
         self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=config.bias)
         self.k_cache = None
-        self.v_vache = None
+        self.v_cache = None
+        self.k_mini = None
+        self.k_maxi = None
+        self.v_mini = None
+        self.v_maxi = None
         # output projection
         self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
         # regularization
@@ -64,22 +82,43 @@ class CausalSelfAttention(nn.Module):
         else:
             q, k ,v = self.c_attn(x[:,T - 1:T,:]).split(self.n_embd,dim = 2)
             T = 1
-        # print(self.type)
+        
         k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         
+
+        if self.quant == True:
+            maxi = torch.max(torch.amax(k,dim = -1),torch.amax(v,dim = -1))
+            mini = torch.min(torch.amin(k,dim = -1),torch.amin(v,dim = -1))
+            
         if self.cache == True:
             if self.k_cache == None:
+                if self.quant == True:
+                    self.maxi = maxi
+                    self.mini = mini
+                    k = kompresja(k,maxi,mini,self.type)
+                    v = kompresja(v,maxi,mini,self.type)
+
                 self.k_cache = k.to(dtype=self.type)
                 self.v_cache = v.to(dtype=self.type)
             else:
+                if self.quant == True:
+                    k = kompresja(k,maxi,mini,self.type)
+                    v = kompresja(v,maxi,mini,self.type)
+                    self.maxi = torch.cat((self.maxi,maxi),dim = 2)
+                    self.mini = torch.cat((self.mini,mini),dim = 2)         
+                
                 self.k_cache = torch.cat((self.k_cache,k.to(dtype=self.type)),dim = 2)
                 self.v_cache = torch.cat((self.v_cache,v.to(dtype=self.type)),dim = 2)     
-            
+                
             k = self.k_cache.to(q.dtype)
             v = self.v_cache.to(q.dtype)
         
+        if self.quant == True:
+            k = przywroc(self.k_cache,self.maxi,self.mini)
+            v = przywroc(self.v_cache,self.maxi,self.mini)
+           
         # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
         if self.flash:
             # efficient attention using Flash Attention CUDA kernels
@@ -351,6 +390,9 @@ class GPT(nn.Module):
 
         for step in range(max_new_tokens):
             # if the sequence context is growing too long we must crop it at block_size
+            if step % 20 == 0:
+                print(step)
+            
             if step == 0:
                 idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
             else:
@@ -385,22 +427,30 @@ class GPT(nn.Module):
         print('cached MB ', suma * 4 / (1024 * 1024))
         return idx
     
-def jakosc(model,use_cache,type,model_1,use_cache_1,type_1,max_new_tokens,idx):
+def jakosc(model,use_cache,type,model_1,use_cache_1,type_1,max_new_tokens,idx,quant):
     for block in model.transformer.h:
         block.attn.type = type
+        block.attn.quant = False
         block.attn.cache = use_cache
         block.attn.k_cache = None
         block.attn.v_cache = None
+        block.attn_maxi = None
+        block.attn_mini = None
 
     for block in model_1.transformer.h:
         block.attn.type = type_1
+        block.attn.quant = quant
         block.attn.cache = use_cache_1
         block.attn.k_cache = None
         block.attn.v_cache = None
+        block.attn_maxi = None
+        block.attn_mini = None
     
     suma = 0
 
     for step in range(max_new_tokens):
+        if step % 30 == 0:
+            print(step)
         if step == 0:
             idx_cond = idx if idx.size(1) <= model.config.block_size else idx[:, -model.config.block_size:]    
             idx_cond_1 = idx if idx.size(1) <= model_1.config.block_size else idx[:, -model_1.config.block_size:]    
@@ -429,13 +479,19 @@ def jakosc(model,use_cache,type,model_1,use_cache_1,type_1,max_new_tokens,idx):
     
     for block in model.transformer.h:
         block.attn.type = torch.float32
+        block.attn.quant = False
         block.attn.cache = False
+        block.attn_maxi = None
+        block.attn_mini = None
         block.attn.k_cache = None
         block.attn.v_cache = None
 
     for block in model_1.transformer.h:
         block.attn.type = torch.float32
+        block.attn.quant = False
         block.attn.cache = False
         block.attn.k_cache = None
         block.attn.v_cache = None
+        block.attn_maxi = None
+        block.attn_mini = None
         

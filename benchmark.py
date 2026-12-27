@@ -52,9 +52,10 @@ def porownaj_jakosc(model,prompt,max_new_tokens):
             type = torch.float32,
             model_1 = model_1,
             use_cache_1 = True,
-            type_1 = torch.float8_e4m3fn,
+            type_1 = torch.int8,
             max_new_tokens = max_new_tokens,
-            idx = prompt.clone()
+            idx = prompt.clone(),
+            quant = True
         )
 
 model = GPT.from_pretrained("gpt2")
@@ -62,6 +63,8 @@ model.to('cpu')
 model.eval()
 enc = tiktoken.get_encoding("gpt2")
 prompt = torch.tensor([enc.eot_token],dtype=torch.long,device='cpu').unsqueeze(0)
-porownaj_jakosc(model,prompt,100)
-porownaj(model,prompt,100)
+for i in range(10):
+    porownaj_jakosc(model,prompt,100)
+
+# porownaj(model,prompt,100)
     
