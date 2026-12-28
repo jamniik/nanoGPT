@@ -63,8 +63,11 @@ model.to('cpu')
 model.eval()
 enc = tiktoken.get_encoding("gpt2")
 prompt = torch.tensor([enc.eot_token],dtype=torch.long,device='cpu').unsqueeze(0)
-for i in range(10):
+for i in range(1):
     porownaj_jakosc(model,prompt,100)
 
 # porownaj(model,prompt,100)
     
+#: aktualizuj T 
+#
+#
