@@ -77,10 +77,9 @@ class CausalSelfAttention(nn.Module):
     def forward(self, x):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
         # calculate query, key, values for all heads in batch and move head forward to be the batch dim
-        krok = self.counter
-        if self.cache == False or krok == 0 :
+        step = self.counter
+        if self.cache == False or step == 0 :
             q, k, v  = self.c_attn(x).split(self.n_embd, dim=2)
-            # print(k)
         
         else:
             q, k ,v = self.c_attn(x[:,T - 1:T,:]).split(self.n_embd,dim = 2)
@@ -100,32 +99,27 @@ class CausalSelfAttention(nn.Module):
             if self.quant == True:
                 k = kompresja(k,maxi_k,mini_k,self.type)
                 v = kompresja(v,maxi_v,mini_v,self.type)
-                self.maxi_k[:,:,krok:krok + T] = maxi_k
-                self.mini_k[:,:,krok:krok + T] = mini_k
-                self.maxi_v[:,:,krok:krok + T] = maxi_v
-                self.mini_v[:,:,krok:krok + T] = mini_v
+                self.maxi_k[:,:,step:step + T] = maxi_k
+                self.mini_k[:,:,step:step + T] = mini_k
+                self.maxi_v[:,:,step:step + T] = maxi_v
+                self.mini_v[:,:,step:step + T] = mini_v
                 
-            self.k_cache[:,:,krok:krok+T,:] = k.to(dtype=self.type)
-            self.v_cache[:,:,krok:krok+T,:] = v.to(dtype=self.type)
+            self.k_cache[:,:,step:step+T,:] = k.to(dtype=self.type)
+            self.v_cache[:,:,step:step+T,:] = v.to(dtype=self.type)
 
             if self.quant == True:
-                k = przywroc(self.k_cache[:,:,:krok + T,:],self.maxi_k[:,:,:krok + T],self.mini_k[:,:,:krok + T])
-                v = przywroc(self.v_cache[:,:,:krok + T,:],self.maxi_v[:,:,:krok + T],self.mini_v[:,:,:krok + T])
+                k = przywroc(self.k_cache[:,:,:step + T,:],self.maxi_k[:,:,:step + T],self.mini_k[:,:,:step + T])
+                v = przywroc(self.v_cache[:,:,:step + T,:],self.maxi_v[:,:,:step + T],self.mini_v[:,:,:step + T])
             else:
-                k = self.k_cache[:,:,:krok + T,:].to(q.dtype)
-                v = self.v_cache[:,:,:krok + T,:].to(q.dtype)
+                k = self.k_cache[:,:,:step + T,:].to(q.dtype)
+                v = self.v_cache[:,:,:step + T,:].to(q.dtype)
         
-        #Todo napisz symulowane Eviction I powinno byc Ok
         t = self.counter + T
-        # print(self.window_size)
         start = max(0,t - self.window_size)
         if t >= self.window_size:
             k = k[:,:,start:t,:]
             v = v[:,:,start:t,:]
-        # print(k[0,0,0,0])
             
-        #jesli sie da to zmniejszamy :O
-        # print(self.counter)
         if self.cache == True:
             self.counter+=T
 
@@ -186,7 +180,7 @@ class GPTConfig:
     n_embd: int = 768
     dropout: float = 0.0
     bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
-def wyczysc(model):
+def clear_model(model):
     for block in model.transformer.h:
         block.attn.type = torch.float32
         block.attn.quant = False
@@ -253,19 +247,13 @@ class GPT(nn.Module):
     def forward(self, idx, targets=None):
         device = idx.device
         b, t = idx.size()
-        poczatek = self.transformer.h[0].attn
-        offset = poczatek.k_cache
+        start = self.transformer.h[0].attn
+        offset = start.k_cache
         if offset == None:
             offset = 0
         else:
-            offset = poczatek.counter
+            offset = start.counter
 
-        global krok 
-        # print("offset : ",offset)
-        # print("cache : ",poczatek.cache)
-        
-        # print("t :",t)
-        # print("block_size :",self.config.block_size)
         assert offset + t <= self.config.block_size, f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
         pos = torch.arange(offset, offset + t, dtype=torch.long, device=device) # shape (t)
 
@@ -402,7 +390,7 @@ class GPT(nn.Module):
     def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None,use_cache = False,type = torch.float32,quant = False,window_size = 1000):
         buffer_cache = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1),GPTConfig.n_embd // GPTConfig.n_head).to(dtype=type)
         buffer_min = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1))
-        wyczysc(self)
+        clear_model(self)
         """
         Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
         the sequence max_new_tokens times, feeding the predictions back into the model each time.
@@ -445,33 +433,33 @@ class GPT(nn.Module):
             # append sampled index to the running sequence and continue
             idx = torch.cat((idx, idx_next), dim=1)
         
-        suma = 0
+        sum = 0
         for block in self.transformer.h:
             if block.attn.cache is False:
                 continue
             block.attn.cache = False
             
             if block.attn.k_cache != None:
-                suma+=block.attn.k_cache.element_size() * block.attn.k_cache.numel()
+                sum+=block.attn.k_cache.element_size() * block.attn.k_cache.numel()
             if block.attn.v_cache != None:
-                suma+=block.attn.v_cache.element_size() * block.attn.v_cache.numel()  
+                sum+=block.attn.v_cache.element_size() * block.attn.v_cache.numel()  
             if block.attn.mini_k !=  None:
-                suma+=block.attn.mini_k.element_size() * block.attn.mini_k.numel()  
-                suma+=block.attn.mini_v.element_size() * block.attn.mini_v.numel()  
-                suma+=block.attn.maxi_k.element_size() * block.attn.maxi_k.numel()  
-                suma+=block.attn.maxi_v.element_size() * block.attn.maxi_v.numel()  
+                sum+=block.attn.mini_k.element_size() * block.attn.mini_k.numel()  
+                sum+=block.attn.mini_v.element_size() * block.attn.mini_v.numel()  
+                sum+=block.attn.maxi_k.element_size() * block.attn.maxi_k.numel()  
+                sum+=block.attn.maxi_v.element_size() * block.attn.maxi_v.numel()  
                 
             block.attn.type = torch.float32
             block.attn.k_cache = None
             block.attn.v_cache = None
-        print('Cached MB ', suma * 4 / (1024 * 1024))
+        print('Cached MB ', sum * 4 / (1024 * 1024))
         return idx
    
-def jakosc(model,max_new_tokens,idx,use_cache,type,quant,window_size,model_1,use_cache_1,type_1,quant_1,window_size_1):
+def quality_test(model,max_new_tokens,idx,use_cache,type,quant,window_size,model_1,use_cache_1,type_1,quant_1,window_size_1):
     buffer_cache = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1),GPTConfig.n_embd // GPTConfig.n_head)
     buffer_min = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1))
-    wyczysc(model)
-    wyczysc(model_1)
+    clear_model(model)
+    clear_model(model_1)
 
     for block in model.transformer.h:
         block.attn.type = type
@@ -501,8 +489,8 @@ def jakosc(model,max_new_tokens,idx,use_cache,type,quant,window_size,model_1,use
                 block.attn.mini_k = buffer_min.clone()
                 block.attn.mini_v = buffer_min.clone()
                 
-    suma = 0
-    suma_cos = 0
+    sum = 0
+    sum_cos = 0
     top1_agreement = 0
     for step in range(max_new_tokens):
         if step == 0:
@@ -519,22 +507,22 @@ def jakosc(model,max_new_tokens,idx,use_cache,type,quant,window_size,model_1,use
         logits, _ = model(idx_cond)
         logits1, _ = model_1(idx_cond_1)
         
-        suma_cos+= F.cosine_similarity(
+        sum_cos+= F.cosine_similarity(
             logits[:,-1,:],
             logits1[:,-1,:],
             dim=-1
         ).mean()
         
-        wybor = logits[:,-1,:].argmax(dim = -1)
-        wybor_1 = logits1[:,-1,:].argmax(dim = -1)
-        if wybor == wybor_1 :
+        choice = logits[:,-1,:].argmax(dim = -1)
+        choice_1 = logits1[:,-1,:].argmax(dim = -1)
+        if choice == choice_1 :
             top1_agreement+=1
         
         mse = 0
         for iterator in range(logits.size(2)):
             mse+=(logits[0,-1,iterator] - logits1[0,-1,iterator]) * (logits[0,-1,iterator] - logits1[0,-1,iterator])
         mse/=logits.size(2)
-        suma+=mse
+        sum+=mse
         
         logits = logits[:,-1,:]
         probs = F.softmax(logits,dim = -1)
@@ -542,7 +530,7 @@ def jakosc(model,max_new_tokens,idx,use_cache,type,quant,window_size,model_1,use
         idx = torch.cat((idx,idx_next),dim = 1)
     
     print("Top-1 agreement",top1_agreement / max_new_tokens)
-    print("Cosine Similarity",suma_cos / max_new_tokens)
-    print("MSE : ",suma / max_new_tokens)
-    wyczysc(model)
-    wyczysc(model_1)
+    print("Cosine Similarity",sum_cos / max_new_tokens)
+    print("MSE : ",sum / max_new_tokens)
+    clear_model(model)
+    clear_model(model_1)

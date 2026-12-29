@@ -7,7 +7,7 @@ Calculates:
 Average Tokens per second (TPS)
 
 Porownaj_Jakosc:
-Calculates an MSE,cosine similarity and Top1 - agreement between 2 models on a fixed length prompt
+Calculates an MSE,cosine similarity and Top1-agreement between 2 models on a fixed length prompt
 
 
 Tested Configurations :

@@ -4,11 +4,11 @@ import statistics
 import tiktoken
 import resource
 from model import GPT
-from model import jakosc
+from model import quality_test
 import copy
 # Window_size still keeps entire Kv Cache but only reads last window_size elements
 # T could be bigger than sliding window size 
-models = {
+configs = {
     "baseline": {"use_cache" : False,"type" : torch.float32,"quant" : False,"window_size" : 1000},
     "kv_cache_BF16": {"use_cache" : True,"type" : torch.bfloat16,"quant" : False,"window_size" : 1000},
     "kv_cache_FP32": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 1000},
@@ -17,6 +17,15 @@ models = {
     "kv_cache_window_size_20": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 10},
     "kv_cache_window_size_40": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 40}   
 }
+def random_prompt(tokenizer,prompt_length):
+    vocab_size = tokenizer.n_vocab
+    prompt = torch.randint(
+        low = 0,
+        high = vocab_size,
+        size = (1,prompt_length),
+    )
+    return prompt
+
 def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant,window_size):
     model.eval()
     times = []
@@ -50,40 +59,48 @@ def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant,wi
         "TPS " : (max_new_tokens / avg)
     }
 
-def porownaj(model,prompt,max_new_tokens):
-    with torch.inference_mode():
-        for key in models:
-            #print(key)
-            wynik = benchmark(model,prompt,max_new_tokens,2,5,models[key]["use_cache"],models[key]["type"],models[key]["quant"],models[key]["window_size"])
-           # print(wynik)
 
-def porownaj_jakosc(model,prompt,max_new_tokens):
+
+def compare(model,prompt,max_new_tokens):
     with torch.inference_mode():
-        for key in models:
+        for key in configs:
+            print(key)
+            score = benchmark(model,prompt,max_new_tokens,2,5,configs[key]["use_cache"],configs[key]["type"],configs[key]["quant"],configs[key]["window_size"])
+            print(score)
+
+def compare_quality(model,prompt,max_new_tokens):
+    with torch.inference_mode():
+        for key in configs:
             model_1 = copy.deepcopy(model)
             print("baseline",key)
-            jakosc(
+            quality_test(
                 model = model,
-                use_cache = models["baseline"]["use_cache"],
-                type = models["baseline"]["type"],
-                quant = models["baseline"]["quant"],
-                window_size = models["baseline"]["window_size"],
+                use_cache = configs["baseline"]["use_cache"],
+                type = configs["baseline"]["type"],
+                quant = configs["baseline"]["quant"],
+                window_size = configs["baseline"]["window_size"],
                 
                 model_1 = model_1,
-                use_cache_1 = models[key]["use_cache"],
-                type_1 = models[key]["type"],
-                quant_1 = models[key]["quant"],
-                window_size_1 = models[key]["window_size"],
+                use_cache_1 = configs[key]["use_cache"],
+                type_1 = configs[key]["type"],
+                quant_1 = configs[key]["quant"],
+                window_size_1 = configs[key]["window_size"],
 
                 max_new_tokens = max_new_tokens,
                 idx = prompt.clone()
             )
+
+def testuj(model,prompt_size,max_new_tokens,tokenizer):
+    for i in range(10):
+        prompt = random_prompt(tokenizer,prompt_size)
+        compare_quality(model,prompt,max_new_tokens)
 
 model = GPT.from_pretrained("gpt2")
 model.to('cpu')
 model.eval()
 enc = tiktoken.get_encoding("gpt2")
 prompt = torch.tensor([enc.eot_token],dtype=torch.long,device='cpu').unsqueeze(0)
-porownaj_jakosc(model,prompt,60)
-porownaj(model,prompt,50)
+testuj(model,5,50,enc)
+#compare_quality(model,prompt,60)
+compare(model,prompt,50)
 
