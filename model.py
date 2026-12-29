@@ -94,6 +94,8 @@ class CausalSelfAttention(nn.Module):
             mini_k = torch.amin(k,dim = -1)
             mini_v = torch.amin(v,dim = -1)
         
+        #Dodanie Jezdzacego Okna 
+        
         if self.cache == True:
             if self.quant == True:
                 k = kompresja(k,maxi_k,mini_k,self.type)
@@ -388,8 +390,9 @@ class GPT(nn.Module):
         return mfu
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None,use_cache = False,type = torch.float32):
-        buffer_cache = torch.zeros(1,n_head,max_new_tokens,n_embd // n_head)
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None,use_cache = False,type = torch.float32,quant = False):
+        buffer_cache = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1),GPTConfig.n_embd // GPTConfig.n_head).to(dtype=type)
+        buffer_min = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1))
         wyczysc(self)
         """
         Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
@@ -399,14 +402,18 @@ class GPT(nn.Module):
         for block in self.transformer.h:
             block.attn.type = type
             block.attn.cache = use_cache
+            block.attn.quant = quant
             block.attn.k_cache = buffer_cache.clone()
             block.attn.v_cache = buffer_cache.clone()
+            if quant == True:
+                block.attn.maxi_k = buffer_min.clone()
+                block.attn.maxi_v = buffer_min.clone()
+                block.attn.mini_k = buffer_min.clone()
+                block.attn.mini_v = buffer_min.clone()
+
 
         for step in range(max_new_tokens):
             # if the sequence context is growing too long we must crop it at block_size
-            if step % 20 == 0:
-                print(step)
-            
             if step == 0:
                 idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
             else:
@@ -441,7 +448,7 @@ class GPT(nn.Module):
         print('cached MB ', suma * 4 / (1024 * 1024))
         return idx
    
-def jakosc(model,use_cache,type,model_1,use_cache_1,type_1,max_new_tokens,idx,quant):
+def jakosc(model,max_new_tokens,idx,use_cache,type,quant,model_1,use_cache_1,type_1,quant_1):
     buffer_cache = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1),GPTConfig.n_embd // GPTConfig.n_head)
     buffer_min = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1))
     wyczysc(model)
@@ -449,25 +456,27 @@ def jakosc(model,use_cache,type,model_1,use_cache_1,type_1,max_new_tokens,idx,qu
 
     for block in model.transformer.h:
         block.attn.type = type
-        block.attn.quant = False
+        block.attn.quant = quant
         block.attn.cache = use_cache
 
         if use_cache == True:
             block.attn.k_cache = buffer_cache.to(dtype=type).clone()
             block.attn.v_cache = buffer_cache.to(dtype=type).clone()
-            # if quant == True:
-            #     block.attn_maxi_k = block.attn_maxi_v = buffer_min
-            #     block.attn_mini_k = block.attn_mini_v = buffer_min
-        
+            if quant == True:
+                block.attn.maxi_k = buffer_min.clone()
+                block.attn.maxi_v = buffer_min.clone()
+                block.attn.mini_k = buffer_min.clone()
+                block.attn.mini_v = buffer_min.clone()
+
     for block in model_1.transformer.h:
         block.attn.type = type_1
-        block.attn.quant = quant
+        block.attn.quant = quant_1
         block.attn.cache = use_cache_1
         
         if use_cache_1 == True:
             block.attn.k_cache = buffer_cache.to(dtype=type_1).clone()
             block.attn.v_cache = buffer_cache.to(dtype=type_1).clone()
-            if quant == True:
+            if quant_1 == True:
                 block.attn.maxi_k = buffer_min.clone()
                 block.attn.maxi_v = buffer_min.clone()
                 block.attn.mini_k = buffer_min.clone()
@@ -475,8 +484,6 @@ def jakosc(model,use_cache,type,model_1,use_cache_1,type_1,max_new_tokens,idx,qu
                 
     suma = 0
     for step in range(max_new_tokens):
-        if step % 30 == 0:
-            print(step)
         if step == 0:
             idx_cond = idx if idx.size(1) <= model.config.block_size else idx[:, -model.config.block_size:]    
             idx_cond_1 = idx if idx.size(1) <= model_1.config.block_size else idx[:, -model_1.config.block_size:]    
@@ -491,6 +498,7 @@ def jakosc(model,use_cache,type,model_1,use_cache_1,type_1,max_new_tokens,idx,qu
         logits1, _ = model_1(idx_cond_1)
         
         mse = 0
+        max_mse = 0
         for iterator in range(logits.size(2)):
             mse+=(logits[0,-1,iterator] - logits1[0,-1,iterator]) * (logits[0,-1,iterator] - logits1[0,-1,iterator])
         mse/=logits.size(2)
