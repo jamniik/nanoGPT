@@ -6,14 +6,18 @@ import resource
 from model import GPT
 from model import jakosc
 import copy
+# Window_size still keeps entire Kv Cache but only reads last window_size elements
+# T could be bigger than sliding window size 
 models = {
-    "baseline": {"use_cache" : False,"type" : torch.float32,"quant" : False},
-    "kv_cache_BF16": {"use_cache" : True,"type" : torch.bfloat16,"quant" : False},
-    "kv_cache_FP32": {"use_cache" : True,"type" : torch.float32,"quant" : False},
-    "kv_cache_quant_8": {"use_cache" : True,"type" : torch.int8,"quant" : True},
-    "kv_cache_quant_16": {"use_cache" : True,"type" : torch.int16,"quant" : True}
+    "baseline": {"use_cache" : False,"type" : torch.float32,"quant" : False,"window_size" : 1000},
+    "kv_cache_BF16": {"use_cache" : True,"type" : torch.bfloat16,"quant" : False,"window_size" : 1000},
+    "kv_cache_FP32": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 1000},
+    "kv_cache_quant_8": {"use_cache" : True,"type" : torch.int8,"quant" : True,"window_size" : 1000},
+    "kv_cache_quant_16": {"use_cache" : True,"type" : torch.int16,"quant" : True,"window_size" : 1000},
+    "kv_cache_window_size_20": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 10},
+    "kv_cache_window_size_40": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 40}   
 }
-def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant):
+def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant,window_size):
     model.eval()
     times = []
 
@@ -31,7 +35,8 @@ def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant):
                 max_new_tokens,
                 use_cache = use_cache,
                 type = type,
-                quant = quant
+                quant = quant,
+                window_size = window_size
             )
         elapsed = time.perf_counter() - start
         if i >= warmup:
@@ -40,7 +45,7 @@ def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant):
     Worst_case = max(times)
     avg = statistics.mean(times)
     return {
-        "Worst_case" : Worst_case
+        "Worst_case" : Worst_case,
         "time " : avg,
         "TPS " : (max_new_tokens / avg)
     }
@@ -48,9 +53,9 @@ def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant):
 def porownaj(model,prompt,max_new_tokens):
     with torch.inference_mode():
         for key in models:
-            print(key)
-            wynik = benchmark(model,prompt,max_new_tokens,2,5,models[key]["use_cache"],models[key]["type"],models[key]["quant"])
-            print(wynik)
+            #print(key)
+            wynik = benchmark(model,prompt,max_new_tokens,2,5,models[key]["use_cache"],models[key]["type"],models[key]["quant"],models[key]["window_size"])
+           # print(wynik)
 
 def porownaj_jakosc(model,prompt,max_new_tokens):
     with torch.inference_mode():
@@ -62,11 +67,13 @@ def porownaj_jakosc(model,prompt,max_new_tokens):
                 use_cache = models["baseline"]["use_cache"],
                 type = models["baseline"]["type"],
                 quant = models["baseline"]["quant"],
+                window_size = models["baseline"]["window_size"],
                 
                 model_1 = model_1,
                 use_cache_1 = models[key]["use_cache"],
                 type_1 = models[key]["type"],
                 quant_1 = models[key]["quant"],
+                window_size_1 = models[key]["window_size"],
 
                 max_new_tokens = max_new_tokens,
                 idx = prompt.clone()
@@ -77,6 +84,6 @@ model.to('cpu')
 model.eval()
 enc = tiktoken.get_encoding("gpt2")
 prompt = torch.tensor([enc.eot_token],dtype=torch.long,device='cpu').unsqueeze(0)
+porownaj_jakosc(model,prompt,60)
 porownaj(model,prompt,50)
-porownaj_jakosc(model,prompt,100)
 
