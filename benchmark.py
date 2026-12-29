@@ -68,39 +68,48 @@ def compare(model,prompt,max_new_tokens):
             score = benchmark(model,prompt,max_new_tokens,2,5,configs[key]["use_cache"],configs[key]["type"],configs[key]["quant"],configs[key]["window_size"])
             print(score)
 
-def compare_quality(model,prompt,max_new_tokens):
+def compare_quality(model,prompt_size,max_new_tokens,tokenizer):
+    prompts = []
+    for i in range(5):
+        prompts.append(random_prompt(tokenizer,prompt_size))
     with torch.inference_mode():
         for key in configs:
-            model_1 = copy.deepcopy(model)
             print("baseline",key)
-            quality_test(
-                model = model,
-                use_cache = configs["baseline"]["use_cache"],
-                type = configs["baseline"]["type"],
-                quant = configs["baseline"]["quant"],
-                window_size = configs["baseline"]["window_size"],
-                
-                model_1 = model_1,
-                use_cache_1 = configs[key]["use_cache"],
-                type_1 = configs[key]["type"],
-                quant_1 = configs[key]["quant"],
-                window_size_1 = configs[key]["window_size"],
+            mse = []
+            top1 = []
+            cos = []
+            for prompt in prompts:
+                model_1 = copy.deepcopy(model)
+                out = quality_test(
+                    model = model,
+                    use_cache = configs["baseline"]["use_cache"],
+                    type = configs["baseline"]["type"],
+                    quant = configs["baseline"]["quant"],
+                    window_size = configs["baseline"]["window_size"],
+                    
+                    model_1 = model_1,
+                    use_cache_1 = configs[key]["use_cache"],
+                    type_1 = configs[key]["type"],
+                    quant_1 = configs[key]["quant"],
+                    window_size_1 = configs[key]["window_size"],
 
-                max_new_tokens = max_new_tokens,
-                idx = prompt.clone()
-            )
+                    max_new_tokens = max_new_tokens,
+                    idx = prompt.clone()
+                )
+                mse.append(out["MSE"])
+                top1.append(out["Top-1_agreement"])
+                cos.append(out["Cosine_Similarity"])
+            print("MSE",sum(mse)/len(mse))
+            print("Top-1 agreement",sum(top1)/len(top1))
+            print("Cosine Similarity",sum(cos)/len(cos))
 
-def testuj(model,prompt_size,max_new_tokens,tokenizer):
-    for i in range(10):
-        prompt = random_prompt(tokenizer,prompt_size)
-        compare_quality(model,prompt,max_new_tokens)
+
 
 model = GPT.from_pretrained("gpt2")
 model.to('cpu')
 model.eval()
 enc = tiktoken.get_encoding("gpt2")
 prompt = torch.tensor([enc.eot_token],dtype=torch.long,device='cpu').unsqueeze(0)
-testuj(model,5,50,enc)
-#compare_quality(model,prompt,60)
+compare_quality(model,10,30,enc)
 compare(model,prompt,50)
 

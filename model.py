@@ -529,8 +529,10 @@ def quality_test(model,max_new_tokens,idx,use_cache,type,quant,window_size,model
         idx_next = torch.multinomial(probs,num_samples = 1)
         idx = torch.cat((idx,idx_next),dim = 1)
     
-    print("Top-1 agreement",top1_agreement / max_new_tokens)
-    print("Cosine Similarity",sum_cos / max_new_tokens)
-    print("MSE : ",sum / max_new_tokens)
     clear_model(model)
     clear_model(model_1)
+    return {
+        "Top-1_agreement" : top1_agreement / max_new_tokens,
+        "Cosine_Similarity" : sum_cos / max_new_tokens,
+        "MSE" : sum / max_new_tokens
+    }
