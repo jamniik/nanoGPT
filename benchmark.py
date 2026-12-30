@@ -6,16 +6,15 @@ import resource
 from model import GPT
 from model import quality_test
 import copy
-# Window_size still keeps entire Kv Cache but only reads last window_size elements
-# T could be bigger than sliding window size 
+#For now with window size I assume that T <= window.size
 configs = {
-    "baseline": {"use_cache" : False,"type" : torch.float32,"quant" : False,"window_size" : 1000},
-    "kv_cache_BF16": {"use_cache" : True,"type" : torch.bfloat16,"quant" : False,"window_size" : 1000},
-    "kv_cache_FP32": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 1000},
-    "kv_cache_quant_8": {"use_cache" : True,"type" : torch.int8,"quant" : True,"window_size" : 1000},
-    "kv_cache_quant_16": {"use_cache" : True,"type" : torch.int16,"quant" : True,"window_size" : 1000},
-    "kv_cache_window_size_20": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 10},
-    "kv_cache_window_size_40": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 40}   
+    "baseline": {"use_cache" : False,"type" : torch.float32,"quant" : False,"window_size" : 1000,"circular" : False},
+    "kv_cache_BF16": {"use_cache" : True,"type" : torch.bfloat16,"quant" : False,"window_size" : 1000,"circular" : False},
+    "kv_cache_FP32": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 1000,"circular" : False},
+    "kv_cache_quant_8": {"use_cache" : True,"type" : torch.int8,"quant" : True,"window_size" : 1000,"circular" : False},
+    "kv_cache_quant_16": {"use_cache" : True,"type" : torch.int16,"quant" : True,"window_size" : 1000,"circular" : False},
+    "kv_cache_window_size_20": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 20,"circular" : True},
+    "kv_cache_window_size_40": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 40,"circular" : True}   
 }
 def random_prompt(tokenizer,prompt_length):
     vocab_size = tokenizer.n_vocab
@@ -59,18 +58,16 @@ def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant,wi
         "TPS " : (max_new_tokens / avg)
     }
 
-
-
 def compare(model,prompt,max_new_tokens):
     with torch.inference_mode():
         for key in configs:
             print(key)
-            score = benchmark(model,prompt,max_new_tokens,2,5,configs[key]["use_cache"],configs[key]["type"],configs[key]["quant"],configs[key]["window_size"])
+            score = benchmark(model,prompt,max_new_tokens,2,5,configs[key]["use_cache"],configs[key]["type"],configs[key]["quant"],configs[key]["window_size"],config[key]["circular"])
             print(score)
 
 def compare_quality(model,prompt_size,max_new_tokens,tokenizer):
     prompts = []
-    for i in range(5):
+    for i in range(5): #Z 1 -> 5
         prompts.append(random_prompt(tokenizer,prompt_size))
     with torch.inference_mode():
         for key in configs:
@@ -86,13 +83,13 @@ def compare_quality(model,prompt_size,max_new_tokens,tokenizer):
                     type = configs["baseline"]["type"],
                     quant = configs["baseline"]["quant"],
                     window_size = configs["baseline"]["window_size"],
-                    
+                    circular = configs["baseline"]["circular"],
                     model_1 = model_1,
                     use_cache_1 = configs[key]["use_cache"],
                     type_1 = configs[key]["type"],
                     quant_1 = configs[key]["quant"],
                     window_size_1 = configs[key]["window_size"],
-
+                    circular_1 = configs[key]["circular"],
                     max_new_tokens = max_new_tokens,
                     idx = prompt.clone()
                 )
@@ -104,12 +101,11 @@ def compare_quality(model,prompt_size,max_new_tokens,tokenizer):
             print("Cosine Similarity",sum(cos)/len(cos))
 
 
-
 model = GPT.from_pretrained("gpt2")
 model.to('cpu')
 model.eval()
 enc = tiktoken.get_encoding("gpt2")
 prompt = torch.tensor([enc.eot_token],dtype=torch.long,device='cpu').unsqueeze(0)
-compare_quality(model,10,30,enc)
+compare_quality(model,5,50,enc)
 compare(model,prompt,50)
 
