@@ -29,7 +29,7 @@ def decompress(val,val_max,val_min):
     scale = (val_max - val_min).unsqueeze(-1)
     return (val.float() - q_min) / (q_max - q_min) * scale + val_min.unsqueeze(-1) 
 
-def ustaw(model,max_new_tokens,idx,use_cache,type,quant,window_size,circular):
+def set_config(model,max_new_tokens,idx,use_cache,type,quant,window_size,circular):
     buffer_cache = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1),GPTConfig.n_embd // GPTConfig.n_head).to(dtype=type)
     buffer_window = torch.zeros(1,GPTConfig.n_head,window_size,GPTConfig.n_embd // GPTConfig.n_head).to(dtype=type)
     buffer_min = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1))
@@ -47,11 +47,22 @@ def ustaw(model,max_new_tokens,idx,use_cache,type,quant,window_size,circular):
             if circular == True:
                 buffer_window,buffer_cache = buffer_cache,buffer_window
             if quant == True:
-                block.attn.maxi_k = buffer_min.clone()
-                block.attn.maxi_v = buffer_min.clone()
-                block.attn.mini_k = buffer_min.clone()
-                block.attn.mini_v = buffer_min.clone()
+                block.attn.k_max = buffer_min.clone()
+                block.attn.v_max = buffer_min.clone()
+                block.attn.k_min = buffer_min.clone()
+                block.attn.v_min = buffer_min.clone()
 
+def recover(self,cache,position,T,dtype):
+    if self.circular == True and position + T > self.window_size:
+        cache_slot = position % self.window_size
+        if position % self.window_size == self.window_size - 1:
+            k = cache[:,:,:self.window_size,:]
+        else:
+            k = torch.cat((cache[:,:,(cache_slot + 1):self.window_size,:],cache[:,:,0:(cache_slot + 1),:]),dim = 2).to(dtype)
+    else:
+        k = cache[:,:,:position + T,:].to(dtype)
+    
+    return k
 
 class LayerNorm(nn.Module):
     """ LayerNorm but with an optional bias. PyTorch doesn't support simply bias=False """
@@ -73,10 +84,10 @@ class CausalSelfAttention(nn.Module):
         self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=config.bias)
         self.k_cache = None
         self.v_cache = None
-        self.mini_k = None
-        self.maxi_k = None
-        self.mini_v = None
-        self.maxi_v = None
+        self.k_min = None
+        self.k_max = None
+        self.v_min = None
+        self.v_max = None
         self.counter = 0
         self.circular = False
         self.window_size = 1000
@@ -102,8 +113,8 @@ class CausalSelfAttention(nn.Module):
     def forward(self, x):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
         # calculate query, key, values for all heads in batch and move head forward to be the batch dim
-        step = self.counter
-        if self.cache == False or step == 0 :
+        position = self.counter
+        if self.cache == False or position == 0 :
             q, k, v  = self.c_attn(x).split(self.n_embd, dim=2)
         
         else:
@@ -113,47 +124,54 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        # Todo cropping T 
+        # If T is bigger than window_size we crop it 
+        #We assume that T >= 1 for prefill and T == 1 for Decoding
+
+        if T > self.window_size:
+            k = k[:,-self.window_size:,:,:]
+            v = v[:,-self.window_size:,:,:]
+
 
         if self.quant == True:
-            maxi_k = torch.amax(k,dim = -1)
-            maxi_v = torch.amax(v,dim = -1)
-            mini_k = torch.amin(k,dim = -1)
-            mini_v = torch.amin(v,dim = -1)
+            k_max = torch.amax(k,dim = -1)
+            v_max = torch.amax(v,dim = -1)
+            k_min = torch.amin(k,dim = -1)
+            v_min = torch.amin(v,dim = -1)
         
-        # Todo simplify and allow circual buffer + qunatization
+        #Zrob jedna zmiane
 
+        if self.quant == True:
+            k = compress(k,k_max,k_min,self.type)
+            v = compress(v,v_max,v_min,self.type)
+        
         if self.cache == True:
-            if self.quant == True:
-                k = compress(k,maxi_k,mini_k,self.type)
-                v = compress(v,maxi_v,mini_v,self.type)
-                self.maxi_k[:,:,step:step + T] = maxi_k
-                self.mini_k[:,:,step:step + T] = mini_k
-                self.maxi_v[:,:,step:step + T] = maxi_v
-                self.mini_v[:,:,step:step + T] = mini_v
-
-            if self.circular == True and T == 1:
-                self.k_cache[:,:,(step) % self.window_size,:] = k.to(dtype=self.type) 
-                self.v_cache[:,:,(step) % self.window_size,:] = v.to(dtype=self.type)
+            if T == 1:
+                cache_slot = position % self.window_size
+                self.k_cache[:,:,(position) % self.window_size,:] = k[:,:,0,:].to(dtype=self.type) 
+                self.v_cache[:,:,(position) % self.window_size,:] = v[:,:,0,:].to(dtype=self.type)
+                if self.quant == True:
+                    self.k_max[:,:,cache_slot] = k_max[:,:,0]
+                    self.k_min[:,:,cache_slot] = k_min[:,:,0]
+                    self.v_max[:,:,cache_slot] = v_max[:,:,0]
+                    self.v_min[:,:,cache_slot] = v_min[:,:,0]
             else:
-                self.k_cache[:,:,step:step+T,:] = k.to(dtype=self.type)
-                self.v_cache[:,:,step:step+T,:] = v.to(dtype=self.type)
-
+                self.k_cache[:,:,position:position+T,:] = k.to(dtype=self.type)
+                self.v_cache[:,:,position:position+T,:] = v.to(dtype=self.type)
+                if self.quant == True:
+                    self.k_max[:,:,position:position + T] = k_max
+                    self.k_min[:,:,position:position + T] = k_min
+                    self.v_max[:,:,position:position + T] = v_max
+                    self.v_min[:,:,position:position + T] = v_min
+        
             if self.quant == True:
-                k = decompress(self.k_cache[:,:,:step + T,:],self.maxi_k[:,:,:step + T],self.mini_k[:,:,:step + T])
-                v = decompress(self.v_cache[:,:,:step + T,:],self.maxi_v[:,:,:step + T],self.mini_v[:,:,:step + T])
+                k = decompress(self.k_cache[:,:,:position + T,:],self.k_max[:,:,:position + T],self.k_min[:,:,:position + T])
+                v = decompress(self.v_cache[:,:,:position + T,:],self.v_max[:,:,:position + T],self.v_min[:,:,:position + T])
             else:
-                if self.circular == True and step + T > self.window_size:
-                    step_mod = step % self.window_size
-                    if step % self.window_size == self.window_size - 1:
-                        k = self.k_cache[:,:,:self.window_size,:]
-                        v = self.v_cache[:,:,:self.window_size,:]
-                    else:
-                        k = torch.cat((self.k_cache[:,:,(step_mod + 1):self.window_size,:],self.k_cache[:,:,0:(step_mod + 1),:]),dim = 2).to(q.dtype)
-                        v = torch.cat((self.v_cache[:,:,(step_mod + 1):self.window_size,:],self.v_cache[:,:,0:(step_mod + 1),:]),dim = 2).to(q.dtype)
-                else:
-                    k = self.k_cache[:,:,:step + T,:].to(q.dtype)
-                    v = self.v_cache[:,:,:step + T,:].to(q.dtype)
+                k = self.k_cache[:,:,:position + T,:]
+                v = self.v_cache[:,:,:position + T,:]
+                
+            k = recover(self,k,position,T,q.dtype)
+            v = recover(self,v,position,T,q.dtype)
         
         if self.cache == True:
             self.counter+=T
@@ -225,8 +243,8 @@ def clear_model(model):
         block.attn.circular = False
         block.attn.counter = 0
         block.attn.window_size = 1000
-        block.attn.maxi_k = block.attn_maxi_v = None
-        block.attn.mini_k = block.attn_mini_v = None
+        block.attn.k_max = block.attn_v_max = None
+        block.attn.k_min = block.attn_v_min = None
 
 class GPT(nn.Module):
 
@@ -438,11 +456,11 @@ class GPT(nn.Module):
         the sequence max_new_tokens times, feeding the predictions back into the model each time.
         Most likely you'll want to make sure to be in model.eval() mode of operation for this.
         """
-        ustaw(self,max_new_tokens,idx,use_cache,type,quant,window_size,circular)
+        set_config(self,max_new_tokens,idx,use_cache,type,quant,window_size,circular)
 
-        for step in range(max_new_tokens):
+        for position in range(max_new_tokens):
             # if the sequence context is growing too long we must crop it at block_size
-            if step == 0:
+            if position == 0:
                 idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
             else:
                 idx_cond = idx
@@ -450,7 +468,7 @@ class GPT(nn.Module):
                     idx_cond = idx[:,-1:]
             # forward the model to get the logits for the index in the sequence
             logits, _ = self(idx_cond)
-            # pluck the logits at the final step and scale by desired temperature
+            # pluck the logits at the final position and scale by desired temperature
             logits = logits[:, -1, :] / temperature
             # optionally crop the logits to only the top k options
             if top_k is not None:
@@ -473,11 +491,11 @@ class GPT(nn.Module):
                 sum+=block.attn.k_cache.element_size() * block.attn.k_cache.numel()
             if block.attn.v_cache != None:
                 sum+=block.attn.v_cache.element_size() * block.attn.v_cache.numel()  
-            if block.attn.mini_k !=  None:
-                sum+=block.attn.mini_k.element_size() * block.attn.mini_k.numel()  
-                sum+=block.attn.mini_v.element_size() * block.attn.mini_v.numel()  
-                sum+=block.attn.maxi_k.element_size() * block.attn.maxi_k.numel()  
-                sum+=block.attn.maxi_v.element_size() * block.attn.maxi_v.numel()  
+            if block.attn.k_min !=  None:
+                sum+=block.attn.k_min.element_size() * block.attn.k_min.numel()  
+                sum+=block.attn.v_min.element_size() * block.attn.v_min.numel()  
+                sum+=block.attn.k_max.element_size() * block.attn.k_max.numel()  
+                sum+=block.attn.v_max.element_size() * block.attn.v_max.numel()  
                 
             block.attn.type = torch.float32
             block.attn.k_cache = None
@@ -488,14 +506,14 @@ class GPT(nn.Module):
 def quality_test(model,max_new_tokens,idx,use_cache,type,quant,window_size,circular,model_1,use_cache_1,type_1,quant_1,window_size_1,circular_1):
     clear_model(model)
     clear_model(model_1)
-    ustaw(model,max_new_tokens,idx,use_cache,type,quant,window_size,circular)
-    ustaw(model_1,max_new_tokens,idx,use_cache_1,type_1,quant_1,window_size_1,circular_1)
+    set_config(model,max_new_tokens,idx,use_cache,type,quant,window_size,circular)
+    set_config(model_1,max_new_tokens,idx,use_cache_1,type_1,quant_1,window_size_1,circular_1)
 
     sum = 0
     sum_cos = 0
     top1_agreement = 0
-    for step in range(max_new_tokens):
-        if step == 0:
+    for position in range(max_new_tokens):
+        if position == 0:
             idx_cond = idx if idx.size(1) <= model.config.block_size else idx[:, -model.config.block_size:]    
             idx_cond_1 = idx if idx.size(1) <= model_1.config.block_size else idx[:, -model_1.config.block_size:]    
         else:
