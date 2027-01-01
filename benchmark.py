@@ -2,7 +2,6 @@ import time
 import torch
 import statistics
 import tiktoken
-import resource
 from model import GPT,quality_test,clear_model
 import copy
 import csv

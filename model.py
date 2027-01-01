@@ -8,7 +8,6 @@ https://github.com/huggingface/transformers/blob/main/src/transformers/models/gp
 """
 import numpy as np
 import math
-import inspect
 from dataclasses import dataclass
 
 import torch
@@ -30,14 +29,15 @@ def decompress(val,val_max,val_min):
     return (val.float() - q_min) / (q_max - q_min) * scale + val_min.unsqueeze(-1) 
 
 def set_config(model,max_new_tokens,idx,use_cache,type,quant,window_size,circular):
-    buffer_cache = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1),GPTConfig.n_embd // GPTConfig.n_head).to(dtype=type)
-    buffer_window = torch.zeros(1,GPTConfig.n_head,window_size,GPTConfig.n_embd // GPTConfig.n_head).to(dtype=type)
-    buffer_min = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1))
+    buffer_cache = torch.zeros(1,model.config.n_head,max_new_tokens + idx.size(1),model.config.n_embd // model.config.n_head).to(dtype=type)
+    buffer_window = torch.zeros(1,model.config.n_head,window_size,model.config.n_embd // model.config.n_head).to(dtype=type)
+    buffer_min = torch.zeros(1,model.config.n_head,max_new_tokens + idx.size(1))
     for block in model.transformer.h:
         block.attn.type = type
         block.attn.quant = quant
         block.attn.cache = use_cache
         block.attn.window_size = window_size
+        block.attn.circular = circular
         if use_cache == True:
             if circular == True:
                 buffer_window,buffer_cache = buffer_cache,buffer_window
@@ -243,8 +243,8 @@ def clear_model(model):
         block.attn.circular = False
         block.attn.counter = 0
         block.attn.window_size = 1000
-        block.attn.k_max = block.attn_v_max = None
-        block.attn.k_min = block.attn_v_min = None
+        block.attn.k_max = block.attn.v_max = None
+        block.attn.k_min = block.attn.v_min = None
 
 class GPT(nn.Module):
 
@@ -319,15 +319,9 @@ class GPT(nn.Module):
             x = block(x)
         x = self.transformer.ln_f(x)
 
-        if targets is not None:
-            # if we are given some desired targets also calculate the loss
-            logits = self.lm_head(x)
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
-        else:
-            # inference-time mini-optimization: only forward the lm_head on the very last position
-            logits = self.lm_head(x[:, [-1], :]) # note: using list [-1] to preserve the time dim
-            loss = None
-        return logits, loss
+        
+        logits = self.lm_head(x[:, [-1], :]) # note: using list [-1] to preserve the time dim
+        return logits, None
     
     @classmethod
     def from_pretrained(cls, model_type, override_args=None):
