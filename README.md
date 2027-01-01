@@ -32,3 +32,4 @@ prompt containing only enc.eot_token and number of generated tokens = 60
 
 #TODO Dodaj wiecej Benchmarkow 
 ![KV cache quality benchmark](KV_cache_plot.png)
+![KV_cache performance benchmark](Performance_plot.png)
