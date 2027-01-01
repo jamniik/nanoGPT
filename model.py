@@ -461,7 +461,7 @@ def quality_test(model,max_new_tokens,idx,use_cache,type,quant,window_size,circu
             logits[:,-1,:],
             logits1[:,-1,:],
             dim=-1
-        ).mean()
+        ).mean().item()
         
         choice = logits[:,-1,:].argmax(dim = -1)
         choice_1 = logits1[:,-1,:].argmax(dim = -1)
