@@ -3,16 +3,11 @@ import torch
 import statistics
 import tiktoken
 import resource
-from model import GPT
-from model import quality_test
+from model import GPT,quality_test,clear_model
 import copy
 import csv
 import os
 
-
-# Todo dodaj kolejne :O 
-# Todo Sprawdz corectness
-# Todo Readme 
 configs = {
     "kv_cache_BF16": {"use_cache" : True,"type" : torch.bfloat16,"quant" : False,"window_size" : 1000,"circular" : False},
     "kv_cache_FP32": {"use_cache" : True,"type" : torch.float32,"quant" : False,"window_size" : 1000,"circular" : False},
@@ -31,17 +26,12 @@ def random_prompt(tokenizer,prompt_length):
     )
     return prompt
 
-def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant,window_size):
+def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant,window_size,circular):
     model.eval()
     times = []
 
     for i in range (warmup + repeats):
-        
-        for j in model.transformer.h:
-            j.attn.cache = use_cache
-            j.attn.k_cache = None
-            j.attn.v_cache = None
-        
+        clear_model(model)
         start = time.perf_counter()
         with torch.inference_mode() :
             output = model.generate(
@@ -50,7 +40,8 @@ def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant,wi
                 use_cache = use_cache,
                 type = type,
                 quant = quant,
-                window_size = window_size
+                window_size = window_size,
+                circular = circular
             )
         elapsed = time.perf_counter() - start
         if i >= warmup:
@@ -64,7 +55,6 @@ def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant,wi
         "TPS " : (max_new_tokens / avg)
     }
 
-#Napraw compare :)
 def compare(model,prompt,max_new_tokens):
     with torch.inference_mode():
         for key in configs:
@@ -77,6 +67,7 @@ def compare(model,prompt,max_new_tokens):
                 5,
                 configs[key]["use_cache"],
                 configs[key]["type"],
+                configs[key]["quant"],
                 configs[key]["window_size"],
                 configs[key]["circular"]
                 )
@@ -91,8 +82,9 @@ def compare_quality(model,prompt_size,max_new_tokens,tokenizer):
         if not file_exists:
             writer.writeheader()
         prompts = []
-        for i in range(1): #Z 1 -> 5
+        for i in range(5): #Z 1 -> 5
             prompts.append(random_prompt(tokenizer,prompt_size))
+        model_1 = copy.deepcopy(model)
         with torch.inference_mode():
             for key in configs:
                 print("baseline",key)
@@ -100,7 +92,6 @@ def compare_quality(model,prompt_size,max_new_tokens,tokenizer):
                 top1 = []
                 cos = []
                 for prompt in prompts:
-                    model_1 = copy.deepcopy(model)
                     out = quality_test(
                         model = model,
                         use_cache = configs["baseline"]["use_cache"],
@@ -128,6 +119,7 @@ def compare_quality(model,prompt_size,max_new_tokens,tokenizer):
                 })
                 f.flush()
 
+torch.manual_seed(42)
 model = GPT.from_pretrained("gpt2")
 model.to('cpu')
 model.eval()

@@ -128,8 +128,10 @@ class CausalSelfAttention(nn.Module):
         #We assume that T >= 1 for prefill and T == 1 for Decoding
 
         if T > self.window_size:
-            k = k[:,-self.window_size:,:,:]
-            v = v[:,-self.window_size:,:,:]
+            q = q[:,:,-self.window_size:,:]
+            k = k[:,:,-self.window_size:,:]
+            v = v[:,:,-self.window_size:,:]
+            T = self.window_size
 
 
         if self.quant == True:
@@ -138,8 +140,6 @@ class CausalSelfAttention(nn.Module):
             k_min = torch.amin(k,dim = -1)
             v_min = torch.amin(v,dim = -1)
         
-        #Zrob jedna zmiane
-
         if self.quant == True:
             k = compress(k,k_max,k_min,self.type)
             v = compress(v,v_max,v_min,self.type)
@@ -327,20 +327,8 @@ class GPT(nn.Module):
             # inference-time mini-optimization: only forward the lm_head on the very last position
             logits = self.lm_head(x[:, [-1], :]) # note: using list [-1] to preserve the time dim
             loss = None
-
         return logits, loss
-
-    def crop_block_size(self, block_size):
-        # model surgery to decrease the block size if necessary
-        # e.g. we may load the GPT2 pretrained model checkpoint (block size 1024)
-        # but want to use a smaller block size for some smaller, simpler model
-        assert block_size <= self.config.block_size
-        self.config.block_size = block_size
-        self.transformer.wpe.weight = nn.Parameter(self.transformer.wpe.weight[:block_size])
-        for block in self.transformer.h:
-            if hasattr(block.attn, 'bias'):
-                block.attn.bias = block.attn.bias[:,:,:block_size,:block_size]
-
+    
     @classmethod
     def from_pretrained(cls, model_type, override_args=None):
         assert model_type in {'gpt2', 'gpt2-medium', 'gpt2-large', 'gpt2-xl'}
@@ -398,66 +386,16 @@ class GPT(nn.Module):
 
         return model
 
-    def configure_optimizers(self, weight_decay, learning_rate, betas, device_type):
-        # start with all of the candidate parameters
-        param_dict = {pn: p for pn, p in self.named_parameters()}
-        # filter out those that do not require grad
-        param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
-        # create optim groups. Any parameters that is 2D will be weight decayed, otherwise no.
-        # i.e. all weight tensors in matmuls + embeddings decay, all biases and layernorms don't.
-        decay_params = [p for n, p in param_dict.items() if p.dim() >= 2]
-        nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
-        optim_groups = [
-            {'params': decay_params, 'weight_decay': weight_decay},
-            {'params': nodecay_params, 'weight_decay': 0.0}
-        ]
-        num_decay_params = sum(p.numel() for p in decay_params)
-        num_nodecay_params = sum(p.numel() for p in nodecay_params)
-        print(f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters")
-        print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters")
-        # Create AdamW optimizer and use the fused version if it is available
-        fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
-        use_fused = fused_available and device_type == 'cuda'
-        extra_args = dict(fused=True) if use_fused else dict()
-        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=betas, **extra_args)
-        print(f"using fused AdamW: {use_fused}")
-
-        return optimizer
-
-    def estimate_mfu(self, fwdbwd_per_iter, dt):
-        """ estimate model flops utilization (MFU) in units of A100 bfloat16 peak FLOPS """
-        # first estimate the number of flops we do per iteration.
-        # see PaLM paper Appendix B as ref: https://arxiv.org/abs/2204.02311
-        N = self.get_num_params()
-        cfg = self.config
-        L, H, Q, T = cfg.n_layer, cfg.n_head, cfg.n_embd//cfg.n_head, cfg.block_size
-        flops_per_token = 6*N + 12*L*H*Q*T
-        flops_per_fwdbwd = flops_per_token * T
-        flops_per_iter = flops_per_fwdbwd * fwdbwd_per_iter
-        # express our flops throughput as ratio of A100 bfloat16 peak flops
-        flops_achieved = flops_per_iter * (1.0/dt) # per second
-        flops_promised = 312e12 # A100 GPU bfloat16 peak flops is 312 TFLOPS
-        mfu = flops_achieved / flops_promised
-        return mfu
-
     @torch.no_grad()
     def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None,use_cache = False,type = torch.float32,quant = False,window_size = 1000,circular = False):
-        buffer_cache = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1),GPTConfig.n_embd // GPTConfig.n_head).to(dtype=type)
-        buffer_window = torch.zeros(1,GPTConfig.n_head,window_size,GPTConfig.n_embd // GPTConfig.n_head).to(dtype=type)
-        buffer_min = torch.zeros(1,GPTConfig.n_head,max_new_tokens + idx.size(1))
-
-        if circular == True:
-            buffer_cache = buffer_window
-
         clear_model(self)
-        
+        set_config(self,max_new_tokens,idx,use_cache,type,quant,window_size,circular)
         """
         Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
         the sequence max_new_tokens times, feeding the predictions back into the model each time.
         Most likely you'll want to make sure to be in model.eval() mode of operation for this.
         """
-        set_config(self,max_new_tokens,idx,use_cache,type,quant,window_size,circular)
-
+        
         for position in range(max_new_tokens):
             # if the sequence context is growing too long we must crop it at block_size
             if position == 0:
@@ -496,11 +434,9 @@ class GPT(nn.Module):
                 sum+=block.attn.v_min.element_size() * block.attn.v_min.numel()  
                 sum+=block.attn.k_max.element_size() * block.attn.k_max.numel()  
                 sum+=block.attn.v_max.element_size() * block.attn.v_max.numel()  
-                
-            block.attn.type = torch.float32
-            block.attn.k_cache = None
-            block.attn.v_cache = None
-        print('Cached MB ', sum * 4 / (1024 * 1024))
+
+        clear_model(self)    
+        print('Cached MB ', sum / (1024 * 1024))
         return idx
    
 def quality_test(model,max_new_tokens,idx,use_cache,type,quant,window_size,circular,model_1,use_cache_1,type_1,quant_1,window_size_1,circular_1):
@@ -538,10 +474,10 @@ def quality_test(model,max_new_tokens,idx,use_cache,type,quant,window_size,circu
         if choice == choice_1 :
             top1_agreement+=1
         
-        mse = 0
-        for iterator in range(logits.size(2)):
-            mse+=(logits[0,-1,iterator] - logits1[0,-1,iterator]) * (logits[0,-1,iterator] - logits1[0,-1,iterator])
-        mse/=logits.size(2)
+        mse = F.mse_loss(
+            logits[:,-1,:],
+            logits1[:,-1,:]
+        ).item()
         sum+=mse
         
         logits = logits[:,-1,:]
