@@ -28,12 +28,12 @@ def random_prompt(tokenizer,prompt_length):
 def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant,window_size,circular):
     model.eval()
     times = []
-
+    cached_mb = 0.0
     for i in range (warmup + repeats):
         clear_model(model)
         start = time.perf_counter()
         with torch.inference_mode() :
-            output = model.generate(
+            cached_mb,output = model.generate(
                 prompt.clone(),
                 max_new_tokens,
                 use_cache = use_cache,
@@ -50,27 +50,42 @@ def benchmark(model,prompt,max_new_tokens,warmup,repeats,use_cache,type,quant,wi
     avg = statistics.mean(times)
     return {
         "Worst_case" : Worst_case,
-        "time " : avg,
-        "TPS " : (max_new_tokens / avg)
+        "Time" : avg,
+        "TPS" : (max_new_tokens / avg),
+        "Cached_mb" : cached_mb
     }
 
 def compare(model,prompt,max_new_tokens):
-    with torch.inference_mode():
-        for key in configs:
-            print(key)
-            score = benchmark(
-                model,
-                prompt,
-                max_new_tokens,
-                2,
-                5,
-                configs[key]["use_cache"],
-                configs[key]["type"],
-                configs[key]["quant"],
-                configs[key]["window_size"],
-                configs[key]["circular"]
+    logfile = "performance_log.csv"
+    fieldnames = ["Config","Worst_case","Time","TPS","Cached_mb"]
+    file_exists = os.path.isfile(logfile)
+    with open(logfile,mode = "a",newline ="") as f:
+        writer = csv.DictWriter(f,fieldnames = fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        with torch.inference_mode():
+            for key in configs:
+                score = benchmark(
+                    model,
+                    prompt,
+                    max_new_tokens,
+                    2,
+                    5,
+                    configs[key]["use_cache"],
+                    configs[key]["type"],
+                    configs[key]["quant"],
+                    configs[key]["window_size"],
+                    configs[key]["circular"]
                 )
-            print(score)
+                writer.writerow({
+                    "Config" : key,
+                    "Worst_case" : score["Worst_case"],
+                    "Time" : score["Time"],
+                    "TPS" : score["TPS"],
+                    "Cached_mb" : score["Cached_mb"]
+                })
+                f.flush()
+                
 
 def compare_quality(model,prompt_size,max_new_tokens,tokenizer):
     logfile = "quality_log.csv"
@@ -124,6 +139,6 @@ model.to('cpu')
 model.eval()
 enc = tiktoken.get_encoding("gpt2")
 prompt = torch.tensor([enc.eot_token],dtype=torch.long,device='cpu').unsqueeze(0)
-compare_quality(model,5,50,enc)
+#compare_quality(model,5,50,enc)
 compare(model,prompt,50)
 

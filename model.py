@@ -430,9 +430,11 @@ class GPT(nn.Module):
                 sum+=block.attn.v_max.element_size() * block.attn.v_max.numel()  
 
         clear_model(self)    
-        print('Cached MB ', sum / (1024 * 1024))
-        return idx
-   
+        return sum / 1024 * 1024,idx
+        # return {
+        #     sum / (1024 * 1024),
+        #     idx' : idx
+        # }
 def quality_test(model,max_new_tokens,idx,use_cache,type,quant,window_size,circular,model_1,use_cache_1,type_1,quant_1,window_size_1,circular_1):
     clear_model(model)
     clear_model(model_1)
