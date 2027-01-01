@@ -31,3 +31,4 @@ prompt containing only enc.eot_token and number of generated tokens = 60
 | Window = 40   | 71.67%          | 0.9297            | 3160.99 |
 
 #TODO Dodaj wiecej Benchmarkow 
+![KV cache quality benchmark](KV_cache_plot.png)
